@@ -284,16 +284,35 @@ class AcademicRepository(private val context:Context) {
     }
     suspend fun refresh():List<Course> = refreshLock.withLock { authorized { account ->
         val html=http.authenticated("kbcx/xskbcx_cxXskbcxIndex.html?gnmkdm=N2151",account.cookie)
-        val document=Jsoup.parse(html)
-        fun selected(id:String)=document.selectFirst("select#$id option[selected]")?.attr("value") ?: document.selectFirst("select#$id option")?.attr("value") ?: error("无法读取当前学期")
-        val body=http.authenticated("kbcx/xskbcx_cxXsgrkb.html?gnmkdm=N2151",account.cookie,mapOf("xnm" to selected("xnm"),"xqm" to selected("xqm"),"kzlx" to "ck","xsdm" to "","kclbdm" to ""))
+        val form=AcademicProtocol.parseScheduleForm(html)
+        val calendarHtml=try {
+            http.authenticated("xtgl/index_cxAreaFive.html?localeKey=zh_CN&gnmkdm=index",account.cookie)
+        } catch (expired:SessionExpired) {
+            throw expired
+        } catch (cancelled:kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_:Throwable) {
+            null
+        }
+        val calendar=calendarHtml?.let(AcademicProtocol::parseCalendarTerm)
+        val cachedTerm=synchronized(scheduleDataLock) {
+            val file=AtomicFile(File(context.filesDir,"native-schedule.json"))
+            if(file.baseFile.exists()) AcademicProtocol.parseCachedScheduleTerm(String(file.readFully())) else null
+        }
+        val cachedStartDate=settings().optString("semesterStartDate").take(10).let {
+            runCatching { LocalDate.parse(it) }.getOrNull()
+        }
+        val target=AcademicProtocol.resolveScheduleRefreshTarget(
+            form=form,
+            calendar=calendar,
+            cachedTerm=cachedTerm,
+            cachedStartDate=cachedStartDate,
+        )
+        val body=http.authenticated("kbcx/xskbcx_cxXsgrkb.html?gnmkdm=N2151",account.cookie,mapOf("xnm" to target.xnm,"xqm" to target.xqm,"kzlx" to "ck","xsdm" to "","kclbdm" to ""))
         CourseParser.fromServer(body)
         check(accounts.read().cookie==account.cookie) { "账号已变更，未保存旧账号的课表" }
-        val calendar=runCatching{http.authenticated("xtgl/index_cxAreaFive.html?localeKey=zh_CN&gnmkdm=index",account.cookie)}.getOrNull()
-        calendar?.let {
-            Regex("学期[（(](\\d{4}-\\d{2}-\\d{2})至").find(Jsoup.parse(it).text())?.groupValues?.get(1)?.let { date ->
-                updateSettings("保存学期日期失败"){it.put("semesterStartDate",date)}
-            }
+        target.semesterStartDate?.let { date ->
+            updateSettings("保存学期日期失败"){it.put("semesterStartDate",date.toString())}
         }
         synchronized(scheduleDataLock) {
             val file=AtomicFile(File(context.filesDir,"native-schedule.json"))
